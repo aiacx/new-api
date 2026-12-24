@@ -11,7 +11,7 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
-// Upgrade all publishers to DUAL before switching any subscriber to REPLAY.
+// REPLAY accepts both legacy notifications and timestamped journal events.
 // Both modes retain the previous per-DB topic for rolling upgrades and rollback.
 func eventMode() string {
 	switch strings.ToUpper(strings.TrimSpace(os.Getenv("PANSTAR_REDIS_EVENTS_MODE"))) {

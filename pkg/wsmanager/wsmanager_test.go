@@ -249,3 +249,28 @@ func TestCloseJournalReplay(t *testing.T) {
 	require.Positive(t, ttl)
 	require.LessOrEqual(t, ttl, time.Minute)
 }
+
+func TestReplayKeepsLegacyPeersWithoutDoubleDispatch(t *testing.T) {
+	resetRegistryForTest()
+	defer resetRegistryForTest()
+	var closed []int
+	events := make(chan *redis.Message, 3)
+	for _, tc := range []struct {
+		id     int
+		at     int64
+		origin string
+	}{
+		{12, 0, "old-peer"}, {14, time.Now().UnixNano(), "journal-peer"}, {16, 0, "self"},
+	} {
+		id := tc.id
+		Register(id, KindRealtime, func(string) { closed = append(closed, id) })
+		body, err := common.Marshal(closeEvent{ChannelIDs: []int{id}, Origin: tc.origin, SentAt: tc.at})
+		require.NoError(t, err)
+		events <- &redis.Message{Payload: string(body)}
+	}
+	close(events)
+	receiveCompatibleEvents(context.Background(), events, "self", true)
+	assert.Equal(t, []int{12}, closed)
+	assert.Equal(t, 1, CloseChannel(14, "stream"))
+	assert.Equal(t, []int{12, 14}, closed)
+}

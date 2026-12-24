@@ -126,15 +126,15 @@ func StartSubscriber(ctx context.Context) {
 		ctx = context.Background()
 	}
 	subscriberOnce.Do(func() {
-		if eventMode() == "REPLAY" {
+		replay := eventMode() == "REPLAY"
+		if replay {
 			reader := newCloseReader(ctx, rdb, getOriginID())
 			go reader.loop(ctx)
-			return
 		}
 		go func() {
 			pubsub := rdb.Subscribe(ctx, channelCloseTopic(rdb.Options().DB))
 			defer pubsub.Close()
-			receiveChannelCloseEvents(ctx, pubsub.Channel(), getOriginID())
+			receiveCompatibleEvents(ctx, pubsub.Channel(), getOriginID(), replay)
 		}()
 	})
 }
@@ -176,6 +176,13 @@ func channelCloseTopic(database int) string {
 }
 
 func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, origin string) {
+	receiveCompatibleEvents(ctx, ch, origin, false)
+}
+
+// During rolling deployment an old peer still sends plain Pub/Sub. Its
+// event never has a timestamp. Journal-backed peers always include one,
+// so only the stream reader may dispatch those events on a REPLAY node.
+func receiveCompatibleEvents(ctx context.Context, ch <-chan *redis.Message, origin string, replay bool) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -189,7 +196,7 @@ func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, or
 				common.SysLog(common.LogText("failed to unmarshal websocket close event: %v", err))
 				continue
 			}
-			if event.Origin == origin {
+			if event.Origin == origin || (replay && event.SentAt != 0) {
 				continue
 			}
 			CloseChannels(event.ChannelIDs, event.Reason)
