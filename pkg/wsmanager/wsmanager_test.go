@@ -186,3 +186,66 @@ func TestRedisChannelCloseEventsStayWithinDatabase(t *testing.T) {
 	// so the retained registration proves isolation without sleeps or polling.
 	assert.Equal(t, 1, CloseChannel(10, "test cleanup"))
 }
+
+func TestCloseJournalReplay(t *testing.T) {
+	resetRegistryForTest()
+	t.Cleanup(resetRegistryForTest)
+	previousEnabled, previousClient := common.RedisEnabled, common.RDB
+	t.Cleanup(func() { common.RedisEnabled, common.RDB = previousEnabled, previousClient })
+	t.Setenv("PANSTAR_REDIS_EVENTS_MODE", "DUAL")
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	address := os.Getenv("TEST_WS_MANAGER_REDIS_ADDR")
+	if address == "" {
+		address = miniredis.RunT(t).Addr()
+	}
+	makeClient := func(db int) *redis.Client {
+		client := redis.NewClient(&redis.Options{Addr: address, DB: db, MaxRetries: -1})
+		t.Cleanup(func() { require.NoError(t, client.Close()) })
+		return client
+	}
+	pub := makeClient(8)
+	common.RedisEnabled, common.RDB = true, pub
+	require.NoError(t, PublishCloseChannels(ctx, []int{33}, "before"))
+	reader := newCloseReader(ctx, redis.NewClient(&redis.Options{Addr: address, DB: 8, MaxRetries: -1}), "different-node")
+	other := newCloseReader(ctx, makeClient(0), "different-node")
+	self := newCloseReader(ctx, makeClient(8), getOriginID())
+	anchor := reader.last
+	require.NotEqual(t, "0-0", anchor)
+	pubsub := pub.Subscribe(ctx, channelCloseTopic(8))
+	defer pubsub.Close()
+	_, err := pubsub.Receive(ctx)
+	require.NoError(t, err)
+	closed := []int{}
+	register := func(id, tag int) { Register(id, KindRealtime, func(string) { closed = append(closed, tag) }) }
+	register(33, 33)
+	register(42, 42)
+	register(23, 23)
+	// Lose the reader transport, publish in both rollout phases, then
+	// recover without another publication to wake the subscriber.
+	require.NoError(t, reader.client.Close())
+	require.NoError(t, PublishCloseChannels(ctx, []int{42, 42}, "disable"))
+	msg, err := pubsub.ReceiveMessage(ctx)
+	require.NoError(t, err)
+	require.Contains(t, msg.Payload, "disable")
+	require.Error(t, reader.poll(ctx))
+	require.Equal(t, anchor, reader.last)
+	time.Sleep(2 * time.Millisecond)
+	register(42, 99)
+	t.Setenv("PANSTAR_REDIS_EVENTS_MODE", "REPLAY")
+	require.NoError(t, PublishCloseChannels(ctx, []int{23}, "delete"))
+	require.NoError(t, other.poll(ctx))
+	require.NoError(t, self.poll(ctx))
+	require.Empty(t, closed)
+	reader.client = makeClient(8)
+	require.NoError(t, reader.poll(ctx))
+	require.NoError(t, reader.poll(ctx))
+	require.Equal(t, []int{42, 23}, closed)
+	require.Equal(t, uint64(0), reader.gaps)
+	require.Equal(t, 2, CloseChannels([]int{33, 42}, "cleanup"))
+	require.ElementsMatch(t, []int{42, 23, 33, 99}, closed)
+	ttl, err := pub.TTL(ctx, reader.key).Result()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Minute)
+}
