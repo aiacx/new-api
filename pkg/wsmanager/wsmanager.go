@@ -21,13 +21,15 @@ const (
 )
 
 type entry struct {
-	id        uint64
-	channelID int
-	kind      string
-	close     func(reason string)
+	registeredAt int64
+	id           uint64
+	channelID    int
+	kind         string
+	close        func(reason string)
 }
 
 type closeEvent struct {
+	SentAt     int64  `json:"sent_at_ns,omitempty"`
 	ChannelIDs []int  `json:"channel_ids"`
 	Reason     string `json:"reason"`
 	Origin     string `json:"origin"`
@@ -56,10 +58,11 @@ func Register(channelID int, kind string, close func(reason string)) func() {
 	}
 	id := atomic.AddUint64(&nextID, 1)
 	e := &entry{
-		id:        id,
-		channelID: channelID,
-		kind:      kind,
-		close:     safeClose,
+		id:           id,
+		registeredAt: time.Now().UnixNano(),
+		channelID:    channelID,
+		kind:         kind,
+		close:        safeClose,
 	}
 
 	mu.Lock()
@@ -91,8 +94,12 @@ func CloseChannel(channelID int, reason string) int {
 }
 
 func CloseChannels(channelIDs []int, reason string) int {
+	return closeBefore(channelIDs, reason, 0)
+}
+
+func closeBefore(channelIDs []int, reason string, cutoff int64) int {
 	reason = normalizeReason(reason)
-	entries := takeEntries(channelIDs)
+	entries := takeEntriesBefore(channelIDs, cutoff)
 	for _, e := range entries {
 		e.close(reason)
 	}
@@ -119,10 +126,15 @@ func StartSubscriber(ctx context.Context) {
 		ctx = context.Background()
 	}
 	subscriberOnce.Do(func() {
+		replay := eventMode() == "REPLAY"
+		if replay {
+			reader := newCloseReader(ctx, rdb, getOriginID())
+			go reader.loop(ctx)
+		}
 		go func() {
 			pubsub := rdb.Subscribe(ctx, channelCloseTopic(rdb.Options().DB))
 			defer pubsub.Close()
-			receiveChannelCloseEvents(ctx, pubsub.Channel(), getOriginID())
+			receiveCompatibleEvents(ctx, pubsub.Channel(), getOriginID(), replay)
 		}()
 	})
 }
@@ -136,7 +148,13 @@ func PublishCloseChannels(ctx context.Context, channelIDs []int, reason string) 
 	if len(ids) == 0 {
 		return nil
 	}
+	mode := eventMode()
+	var sentAt int64
+	if mode != "LEGACY" {
+		sentAt = time.Now().UnixNano()
+	}
 	payload, err := common.Marshal(closeEvent{
+		SentAt:     sentAt,
 		ChannelIDs: ids,
 		Reason:     normalizeReason(reason),
 		Origin:     getOriginID(),
@@ -144,7 +162,11 @@ func PublishCloseChannels(ctx context.Context, channelIDs []int, reason string) 
 	if err != nil {
 		return err
 	}
-	return rdb.Publish(ctx, channelCloseTopic(rdb.Options().DB), payload).Err()
+	topic := channelCloseTopic(rdb.Options().DB)
+	if mode != "LEGACY" {
+		return appendClose.Run(ctx, rdb, []string{topic + ":v1"}, topic, payload).Err()
+	}
+	return rdb.Publish(ctx, topic, payload).Err()
 }
 
 func channelCloseTopic(database int) string {
@@ -154,6 +176,13 @@ func channelCloseTopic(database int) string {
 }
 
 func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, origin string) {
+	receiveCompatibleEvents(ctx, ch, origin, false)
+}
+
+// During rolling deployment an old peer still sends plain Pub/Sub. Its
+// event never has a timestamp. Journal-backed peers always include one,
+// so only the stream reader may dispatch those events on a REPLAY node.
+func receiveCompatibleEvents(ctx context.Context, ch <-chan *redis.Message, origin string, replay bool) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -167,7 +196,7 @@ func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, or
 				common.SysLog(common.LogText("failed to unmarshal websocket close event: %v", err))
 				continue
 			}
-			if event.Origin == origin {
+			if event.Origin == origin || (replay && event.SentAt != 0) {
 				continue
 			}
 			CloseChannels(event.ChannelIDs, event.Reason)
@@ -175,7 +204,7 @@ func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, or
 	}
 }
 
-func takeEntries(channelIDs []int) []*entry {
+func takeEntriesBefore(channelIDs []int, cutoff int64) []*entry {
 	ids := uniqueChannelIDs(channelIDs)
 	if len(ids) == 0 {
 		return nil
@@ -186,10 +215,16 @@ func takeEntries(channelIDs []int) []*entry {
 
 	var entries []*entry
 	for _, channelID := range ids {
-		for _, e := range registry[channelID] {
+		for id, e := range registry[channelID] {
+			if cutoff > 0 && e.registeredAt > cutoff {
+				continue
+			}
 			entries = append(entries, e)
+			delete(registry[channelID], id)
 		}
-		delete(registry, channelID)
+		if len(registry[channelID]) == 0 {
+			delete(registry, channelID)
+		}
 	}
 	return entries
 }
